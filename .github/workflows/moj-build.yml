@@ -134,6 +134,11 @@ jobs:
           patch("src/generate_wsc.f90", "!$omp do collapse(2) schedule(dynamic,32)", "!$omp do schedule(dynamic)")
           # -axAVX2 and -r8 are Linux spellings of ifx options
           patch("cmake/CMakeLists.txt", 'set(dialects "-axAVX2 -r8 -traceback")', 'set(dialects "/real-size:64 /traceback")')
+          # Windows ifx build crashes (access violation) in gfn2.f90 parameter setup:
+          # compile the set-up-only parameter files without optimisation
+          with open("CMakeLists.txt", "a", encoding="utf-8") as fh:
+              fh.write('\nset_source_files_properties(src/xtb/gfn0.f90 src/xtb/gfn1.f90 src/xtb/gfn2.f90'
+                       ' PROPERTIES COMPILE_OPTIONS "/Od")\n')
           '@ | Set-Content -Encoding ascii patch_ifx.py
           python patch_ifx.py
           if ($LASTEXITCODE -ne 0) { throw 'ifx source patch failed.' }
