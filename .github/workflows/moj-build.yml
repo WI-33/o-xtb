@@ -1,5 +1,5 @@
 # o-xtb dla i7-6820HQ: ifx + statyczny oneMKL; jedyna DLL obok exe to libiomp5md.dll
-name: Windows o-xtb MKL static
+name: Windows o-xtb MKL static (conda)
 
 on:
   workflow_dispatch:
@@ -26,34 +26,28 @@ jobs:
       - name: Initialize MSVC environment first
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Install Intel Fortran Compiler and oneMKL
+      - name: Install ifx and static oneMKL from conda-forge
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          micromamba-root-path: C:\mm
+          environment-name: intel
+          create-args: >-
+            ifx_win-64=2025.3.2
+            mkl-static=2025.3.1
+          init-shell: none
+
+      - name: Set compiler and MKL paths
         run: |
           $ErrorActionPreference = 'Stop'
-          # oneMKL 2025.3 ships *.2.dll; 2026.x ships *.3.dll
-          $packages = @{ 'Intel.FortranCompiler' = '2025.3.3'; 'Intel.oneMKL' = '2025.3.1' }
-          foreach ($pkg in $packages.Keys) {
-            Write-Host "Installing $pkg $($packages[$pkg])..."
-            winget install --id $pkg --exact --version $packages[$pkg] --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
-            if ($LASTEXITCODE -ne 0) {
-              throw "Could not install $pkg (exit $LASTEXITCODE)."
-            }
+          $root = 'C:\mm\envs\intel\Library'
+          foreach ($f in 'bin\ifx.exe', 'lib\mkl_core.lib', 'lib\libiomp5md.lib', 'bin\libiomp5md.dll') {
+            if (-not (Test-Path "$root\$f")) { throw "Missing $root\$f" }
           }
-
-      - name: Initialize oneAPI environment and verify compiler/MKL
-        shell: cmd
-        run: |
-          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64
-          if errorlevel 1 exit /b 1
-          where ifx
-          if errorlevel 1 exit /b 1
-          where cl
-          if errorlevel 1 exit /b 1
-          if not defined MKLROOT exit /b 1
-          if not exist "%MKLROOT%\lib\mkl_core.lib" exit /b 1
-          echo MKLROOT=%MKLROOT%>>%GITHUB_ENV%
-          echo PATH=%PATH%>>%GITHUB_ENV%
-          echo LIB=%LIB%>>%GITHUB_ENV%
-          echo INCLUDE=%INCLUDE%>>%GITHUB_ENV%
+          "$root\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          "MKLROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "LIB=$root\lib;$env:LIB" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          & "$root\bin\ifx.exe" /what
+          if ($LASTEXITCODE -ne 0) { throw 'ifx does not start.' }
 
       - name: Install CMake and Ninja
         run: |
@@ -103,11 +97,10 @@ jobs:
       - name: Configure o-xtb with Intel ifx and oneMKL (Skylake AVX2 / O2)
         run: |
           $ErrorActionPreference = 'Stop'
-          $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
           $mklLibDir = Join-Path $env:MKLROOT 'lib'
 
-          $ompLib = Get-ChildItem -Path $oneApi -Filter 'libiomp5md.lib' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $ompLib) { throw 'Could not locate libiomp5md.lib in Intel oneAPI.' }
+          $ompLib = Get-Item (Join-Path $mklLibDir 'libiomp5md.lib')
+          if (-not $ompLib) { throw 'Could not locate libiomp5md.lib in the conda environment.' }
 
           $mklLp64 = Join-Path $mklLibDir 'mkl_intel_lp64.lib'
           $mklThr  = Join-Path $mklLibDir 'mkl_intel_thread.lib'
@@ -152,10 +145,9 @@ jobs:
       - name: Package oxtb.exe and check DLL dependencies
         run: |
           $ErrorActionPreference = 'Stop'
-          $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item build\oxtb.exe dist
-          $omp = Get-ChildItem -Path "$oneApi\compiler" -Filter libiomp5md.dll -File -Recurse | Select-Object -First 1
+          $omp = Get-Item "$env:MKLROOT\bin\libiomp5md.dll"
           if (-not $omp) { throw 'libiomp5md.dll not found.' }
           Copy-Item $omp.FullName dist
 
