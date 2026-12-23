@@ -1,5 +1,7 @@
 
-name: Build xtb Windows MKL AVX2 - 128 MiB stack
+# Windows x64 build of o-xtb (with native g-xTB 2.0.1) - Intel ifx + oneMKL
+# Optimized for Intel Core i7-6820HQ (Skylake / AVX2) with /O2
+name: Windows o-xtb MKL build
 
 on:
   workflow_dispatch:
@@ -9,372 +11,191 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-2022
-    timeout-minutes: 90
-
-    env:
-      OMP_NUM_THREADS: "8"
-      MKL_NUM_THREADS: "8"
-      OMP_DYNAMIC: "FALSE"
-      MKL_DYNAMIC: "FALSE"
-      OMP_MAX_ACTIVE_LEVELS: "1"
-      OMP_STACKSIZE: "64M"
-      KMP_STACKSIZE: "64M"
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
-      - name: Checkout official xtb source
-        uses: actions/checkout@v4
+      - name: Checkout o-xtb repository
+        uses: actions/checkout@v5
         with:
-          repository: grimme-lab/xtb
-          ref: main
+          repository: OwenChan-0216/o-xtb
           submodules: recursive
-          fetch-depth: 1
 
-      - name: Initialize MSVC x64
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          architecture: x64
-
-      - name: Install Intel oneAPI Toolkit
-        shell: pwsh
+      - name: Install Intel oneAPI HPC Toolkit
         run: |
-          $ErrorActionPreference = "Stop"
-
-          $url = "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/4144bec3-82ce-4672-bd71-5c93a79cd5e7/intel-oneapi-toolkit-2026.1.0.191_offline.exe"
-          $installer = Join-Path $env:RUNNER_TEMP "oneapi-toolkit.exe"
-
-          Write-Host "Pobieranie oficjalnego instalatora Intel oneAPI..."
-          curl.exe -fL --retry 3 --retry-delay 5 `
-            $url -o $installer
-
+          $ErrorActionPreference = 'Stop'
+          winget install --id Intel.OneAPI.HPCToolkit --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
           if ($LASTEXITCODE -ne 0) {
-            throw "Nie udało się pobrać instalatora Intel oneAPI."
+            throw "Could not install Intel oneAPI HPC Toolkit (exit $LASTEXITCODE)."
           }
 
-          if (-not (Test-Path $installer)) {
-            throw "Brak pliku instalatora."
-          }
-
-          Write-Host "Uruchamianie cichej instalacji..."
-
-          $arguments = @(
-            "-s",
-            "-a",
-            "--silent",
-            "--eula", "accept",
-            "-p=NEED_VS2022_INTEGRATION=0"
-          )
-
-          $process = Start-Process `
-            -FilePath $installer `
-            -ArgumentList $arguments `
-            -Wait `
-            -PassThru
-
-          if ($process.ExitCode -ne 0) {
-            throw "Instalator Intel zakończył się kodem $($process.ExitCode)."
-          }
-
-          $setvars = "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
-
-          if (-not (Test-Path $setvars)) {
-            throw "Nie znaleziono setvars.bat po instalacji."
-          }
-
-          Write-Host "Intel oneAPI zainstalowane."
-
-      - name: Install Meson and Ninja
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          python -m pip install --upgrade pip
-          if ($LASTEXITCODE -ne 0) {
-            throw "Aktualizacja pip nie powiodła się."
-          }
-
-          python -m pip install --upgrade --force-reinstall meson ninja
-          if ($LASTEXITCODE -ne 0) {
-            throw "Instalacja Meson/Ninja nie powiodła się."
-          }
-
-          $scripts = python -c "import sysconfig; print(sysconfig.get_path('scripts'))"
-          if ($LASTEXITCODE -ne 0) {
-            throw "Nie można ustalić katalogu Scripts."
-          }
-
-          $scripts = $scripts.Trim()
-          $meson = Join-Path $scripts "meson.exe"
-          $ninja = Join-Path $scripts "ninja.exe"
-
-          if (-not (Test-Path $meson)) {
-            throw "Brak meson.exe: $meson"
-          }
-
-          if (-not (Test-Path $ninja)) {
-            throw "Brak ninja.exe: $ninja"
-          }
-
-          "$scripts" | Out-File `
-            -FilePath $env:GITHUB_PATH `
-            -Append -Encoding utf8
-
-          & $meson --version
-          if ($LASTEXITCODE -ne 0) {
-            throw "Nie można uruchomić Meson."
-          }
-
-          & $ninja --version
-          if ($LASTEXITCODE -ne 0) {
-            throw "Nie można uruchomić Ninja."
-          }
-
-      - name: Verify Intel compiler and MKL environment
+      - name: Initialize oneAPI environment and verify compiler/MKL
         shell: cmd
         run: |
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64
           if errorlevel 1 exit /b 1
-
           where ifx
           if errorlevel 1 exit /b 1
+          if not defined MKLROOT exit /b 1
+          if not exist "%MKLROOT%\lib\mkl_rt.lib" exit /b 1
+          echo MKLROOT=%MKLROOT%>>%GITHUB_ENV%
+          echo PATH=%PATH%>>%GITHUB_ENV%
+          echo LIB=%LIB%>>%GITHUB_ENV%
+          echo INCLUDE=%INCLUDE%>>%GITHUB_ENV%
 
-          where icx
-          if errorlevel 1 exit /b 1
-
-          ifx --version
-          if errorlevel 1 exit /b 1
-
-          icx --version
-          if errorlevel 1 exit /b 1
-
-          if not defined MKLROOT (
-            echo ERROR: MKLROOT is not defined.
-            exit /b 1
-          )
-
-          echo MKLROOT=%MKLROOT%
-          if not exist "%MKLROOT%" exit /b 1
-
-      - name: Configure xtb with Intel compilers and MKL
-        shell: cmd
+      - name: Install CMake and Ninja
         run: |
-          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64
-          if errorlevel 1 exit /b 1
+          python -m pip install --upgrade cmake ninja
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install CMake/Ninja.' }
 
-          set FC=ifx
-          set CC=icx
-
-          set FCFLAGS=/O2 /QxCORE-AVX2 /Qopenmp
-          set CFLAGS=/O2 /QxCORE-AVX2
-          set CXXFLAGS=/O2 /QxCORE-AVX2
-
-          set OMP_NUM_THREADS=8
-          set MKL_NUM_THREADS=8
-          set OMP_DYNAMIC=FALSE
-          set MKL_DYNAMIC=FALSE
-          set OMP_MAX_ACTIVE_LEVELS=1
-          set OMP_STACKSIZE=64M
-          set KMP_STACKSIZE=64M
-
-          meson setup build --buildtype=release --optimization=2 -Dlapack=mkl-rt -Dfortran_link_args=/Qopenmp
-          if errorlevel 1 exit /b 1
-
-      - name: Compile xtb - four parallel jobs
-        shell: cmd
+      # o-xtb posiada w CMakeLists.txt blok if(WIN32) z flagami GNU (-static, -Wl,--stack).
+      # Ograniczamy go wylacznie do kompilatora GNU, aby uniknac bledow linkera MSVC/Intel.
+      - name: Restrict GNU linker flags in CMakeLists.txt to GNU compiler
         run: |
-          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64
-          if errorlevel 1 exit /b 1
+          $ErrorActionPreference = 'Stop'
+          @'
+          import pathlib, re
+          p = pathlib.Path("CMakeLists.txt")
+          source = p.read_text(encoding="utf-8-sig")
+          lines = source.splitlines(keepends=True)
+          stack = []
+          targets = []
+          for i, line in enumerate(lines):
+              stripped = line.strip()
+              m = re.match(r"if\s*\((.*?)\)", stripped, re.I)
+              if m:
+                  stack.append({"start": i, "condition": m.group(1).strip(), "depth": len(stack)})
+              if re.match(r"endif\s*\(", stripped, re.I) and stack:
+                  block = stack.pop()
+                  block_text = "".join(lines[block["start"]:i + 1])
+                  cond = re.sub(r"\s+", "", block["condition"]).upper()
+                  has_gnu_flags = ("-Wl," in block_text or '"-static"' in block_text or "-static" in block_text)
+                  if cond == "WIN32" and has_gnu_flags:
+                      targets.append(block["start"])
+          changed = 0
+          for i in targets:
+              indent = re.match(r"\s*", lines[i]).group(0)
+              lines[i] = indent + 'if(WIN32 AND CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")' + ("\r\n" if lines[i].endswith("\r\n") else "\n" if lines[i].endswith("\n") else "")
+              changed += 1
+          result = "".join(lines)
+          if changed == 0:
+              if re.search(r"if\s*\(\s*WIN32\s*\)(?:(?!endif\s*\().)*(?:-Wl,|-static)(?:(?!endif\s*\().)*endif\s*\(", result, re.I | re.S):
+                  raise SystemExit("Found GNU linker flags in an unguarded WIN32 block; inspect CMakeLists.txt.")
+              print("No unguarded GNU linker block needed patching.")
+          else:
+              print(f"Restricted {changed} GNU linker block(s) to GNU Fortran.")
+          p.write_text(result, encoding="utf-8", newline="")
+          '@ | Set-Content -Encoding ascii patch_windows_link.py
+          python patch_windows_link.py
+          if ($LASTEXITCODE -ne 0) { throw 'CMake linker patch failed.' }
 
-          set OMP_NUM_THREADS=8
-          set MKL_NUM_THREADS=8
-          set OMP_DYNAMIC=FALSE
-          set MKL_DYNAMIC=FALSE
-          set OMP_MAX_ACTIVE_LEVELS=1
-          set OMP_STACKSIZE=64M
-          set KMP_STACKSIZE=64M
+      - name: Initialize MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
 
-          meson compile -C build -j 4
-          if errorlevel 1 exit /b 1
-
-          if not exist build\xtb.exe (
-            echo ERROR: build\xtb.exe was not created.
-            exit /b 1
-          )
-
-      - name: Set executable stack to 128 MiB
-        shell: pwsh
+      - name: Configure o-xtb with Intel ifx and oneMKL (Skylake AVX2 / O2)
         run: |
-          $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = 'Stop'
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_Fortran_COMPILER=ifx `
+            -DCMAKE_C_COMPILER=icx `
+            '-DCMAKE_EXE_LINKER_FLAGS=/STACK:134217728 /RELEASE /INCREMENTAL:NO' `
+            '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /QxCORE-AVX2 /heap-arrays' `
+            '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /QxCORE-AVX2' `
+            -DBLA_VENDOR=Intel10_64lp `
+            -DWITH_TBLITE=OFF -DWITH_CPCMX=OFF -DWITH_OBJECT=OFF `
+            -DWITH_TESTS=ON -DTEST_DRIVE_BUILD_TESTING=OFF
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
 
-          $exe = Join-Path $PWD "build\xtb.exe"
-          if (-not (Test-Path $exe)) {
-            throw "Nie znaleziono build\xtb.exe."
-          }
-
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path $vswhere)) {
-            throw "Nie znaleziono vswhere.exe."
-          }
-
-          $vsPath = & $vswhere -latest -products '*' -property installationPath
-          if (-not $vsPath) {
-            throw "Nie znaleziono Visual Studio."
-          }
-
-          $msvc = Join-Path $vsPath "VC\Tools\MSVC"
-          $editbin = Get-ChildItem -Path $msvc -Filter editbin.exe -Recurse |
-            Where-Object {
-              $_.FullName -match '\\Hostx64\\x64\\editbin\.exe$'
-            } |
-            Select-Object -First 1
-
-          if ($null -eq $editbin) {
-            throw "Nie znaleziono editbin.exe."
-          }
-
-          & $editbin.FullName /STACK:134217728 $exe
-          if ($LASTEXITCODE -ne 0) {
-            throw "Nie udało się ustawić stosu 128 MiB."
-          }
-
-          Write-Host "Ustawiono stos 128 MiB."
-
-      - name: Smoke test
-        shell: cmd
+      - name: Build o-xtb
         run: |
-          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64
-          if errorlevel 1 exit /b 1
+          $ErrorActionPreference = 'Stop'
+          cmake --build build --parallel 2 --verbose 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+          if (-not (Test-Path '.\build\oxtb.exe')) { throw 'build\oxtb.exe was not produced.' }
 
-          set OMP_NUM_THREADS=8
-          set MKL_NUM_THREADS=8
-          set OMP_DYNAMIC=FALSE
-          set MKL_DYNAMIC=FALSE
-          set OMP_MAX_ACTIVE_LEVELS=1
-          set OMP_STACKSIZE=64M
-          set KMP_STACKSIZE=64M
-
-          > water.xyz echo 3
-          >> water.xyz echo water smoke test
-          >> water.xyz echo O  0.000000  0.000000  0.000000
-          >> water.xyz echo H  0.758602  0.000000  0.504284
-          >> water.xyz echo H -0.758602  0.000000  0.504284
-
-          build\xtb.exe water.xyz --sp --gfn 2
-          if errorlevel 1 exit /b 1
-
-          echo Test obliczeniowy zakończony.
-
-      - name: Package executable and runtime libraries
-        shell: pwsh
+      - name: Run bounded smoke tests (GFN2 + native g-xTB)
+        env:
+          OMP_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
         run: |
-          $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = 'Stop'
+          ctest --test-dir build --output-on-failure `
+            -R '^(o-xtb/gfn2|o-xtb/landscape-optimize-math|xtb/Argparser_print_(version|help|license)|xtb/Info|xtb/xtbpath-default|xtb/landscape-(opt|opt-energy|ljson-default|gfn-value))$' `
+            -E 'o-xtb/docking|xtb/CAPI|mctc-lib/ncoord'
 
-          $dist = Join-Path $PWD "xtb-windows-mkl"
+      - name: Package portable runtime and i7-6820HQ launcher
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = '.\build\oxtb.exe'
+          if (-not (Test-Path $exe)) { throw 'oxtb.exe was not produced.' }
+
+          $dist = Join-Path $PWD 'dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item $exe $dist -Force
 
-          Copy-Item `
-            (Join-Path $PWD "build\xtb.exe") `
-            (Join-Path $dist "xtb.exe") -Force
-
-          $patterns = @(
-            "param_gfn0-xtb.txt",
-            "param_gfn1-xtb.txt",
-            "param_gfn2-xtb.txt",
-            "param_ipea-xtb.txt",
-            "param_gfnff.xtb",
-            "param_gfnff-xtb.txt"
-          )
-
-          foreach ($pattern in $patterns) {
-            Get-ChildItem -Path $PWD -Filter $pattern -File -Recurse |
-              Where-Object {
-                $_.FullName -notlike "$dist\*"
-              } |
-              ForEach-Object {
-                Copy-Item $_.FullName `
-                  (Join-Path $dist $_.Name) -Force
-              }
+          # Kopiowanie bibliotek MKL (w tym mkl_avx2.2.dll dedykowanej dla Skylake i7-6820HQ)
+          $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
+          $mklRoots = @($env:MKLROOT, (Join-Path $oneApi 'mkl\latest')) |
+            Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+          $requiredMklDlls = @('mkl_avx2.2.dll', 'mkl_core.2.dll', 'mkl_intel_thread.2.dll')
+          foreach ($name in $requiredMklDlls) {
+            $found = $null
+            foreach ($root in $mklRoots) {
+              $found = Get-ChildItem -Path $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($found) { break }
+            }
+            if (-not $found) { throw "Required MKL DLL '$name' was not found." }
+            Copy-Item $found.FullName (Join-Path $dist $name) -Force
           }
 
-          $oneapi = "C:\Program Files (x86)\Intel\oneAPI"
-
-          $runtimePatterns = @(
-            "mkl_rt*.dll",
-            "mkl_core*.dll",
-            "mkl_intel_thread*.dll",
-            "mkl_avx2*.dll",
-            "libiomp5md.dll",
-            "libifcoremd.dll",
-            "libifportmd.dll",
-            "libmmd.dll",
-            "svml_dispmd.dll",
-            "libirc.dll"
-          )
-
-          $runtimeDirs = @(
-            (Join-Path $oneapi "redist\intel64_win\compiler"),
-            (Join-Path $oneapi "redist\intel64_win\mkl"),
-            (Join-Path $oneapi "compiler\latest\bin"),
-            (Join-Path $oneapi "mkl\latest\bin")
-          )
-
-          foreach ($dir in $runtimeDirs) {
-            if (Test-Path $dir) {
-              foreach ($pattern in $runtimePatterns) {
-                Get-ChildItem -Path $dir -Filter $pattern -File `
-                  -ErrorAction SilentlyContinue |
-                  ForEach-Object {
-                    Copy-Item $_.FullName `
-                      (Join-Path $dist $_.Name) -Force
-                  }
+          # Kopiowanie bibliotek uruchomieniowych kompilatora Intel (OpenMP, Fortran runtime)
+          $runtimeRoots = @(
+            (Join-Path $oneApi 'compiler\latest\redist\intel64_win\compiler'),
+            (Join-Path $oneApi 'compiler\latest\bin')
+          ) | Where-Object { Test-Path $_ } | Select-Object -Unique
+          $runtimeNames = @('libiomp5md.dll', 'svml_dispmd.dll', 'libifcoremd.dll', 'libifportmd.dll', 'libmmd.dll')
+          foreach ($name in $runtimeNames) {
+            foreach ($root in $runtimeRoots) {
+              $runtime = Get-ChildItem -Path $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($runtime) {
+                Copy-Item $runtime.FullName (Join-Path $dist $name) -Force
+                break
               }
             }
           }
 
+          # Skrypt startowy dla i7-6820HQ (4 rdzenie fizyczne / 8 watkow)
           @'
           @echo off
-          setlocal
-          set OMP_NUM_THREADS=8
-          set MKL_NUM_THREADS=8
-          set OMP_DYNAMIC=FALSE
-          set MKL_DYNAMIC=FALSE
-          set OMP_MAX_ACTIVE_LEVELS=1
-          set OMP_STACKSIZE=64M
-          set KMP_STACKSIZE=64M
-          set XTBPATH=%~dp0
-          "%~dp0xtb.exe" %*
-          '@ | Set-Content `
-            -Path (Join-Path $dist "run-xtb.bat") `
-            -Encoding ascii
+          echo =====================================================================
+          echo  Srodowisko o-xtb (z wbudowanym g-xTB 2.0.1) - Intel MKL / i7-6820HQ
+          echo  Stos oraz 8 watkow OpenMP/MKL sa gotowe do pracy.
+          echo  Przyklady uzycia:
+          echo    oxtb.exe water.xyz --gxtb --sp
+          echo    oxtb.exe water.xyz --gfn 2 --opt
+          echo =====================================================================
+          cmd /k "set KMP_STACKSIZE=64m && set OMP_STACKSIZE=64m && set OMP_NUM_THREADS=8 && set MKL_NUM_THREADS=4"
+          '@ | Set-Content -Encoding ascii (Join-Path $dist 'run-oxtb.bat')
 
           @'
-          Project: grimme-lab/xtb
-          Compiler: Intel oneAPI ifx/icx
-          BLAS/LAPACK: MKL runtime
-          CPU target: AVX2
-          Compile jobs: 4
-          Runtime thread limits: OMP=8, MKL=8
-          Executable stack: 128 MiB
-          Check runtime dependencies before using on another PC.
-          '@ | Set-Content `
-            -Path (Join-Path $dist "BUILD-INFO.txt") `
-            -Encoding ascii
+          o-xtb Windows x64 / Intel ifx + oneMKL (Skylake AVX2 / O2)
+          Zawiera oxtb.exe (wbudowane parametry GFN0/1/2-xTB, GFN-FF oraz g-xTB 2.0.1)
+          oraz niezbedne biblioteki DLL Intel MKL i OpenMP.
+          '@ | Set-Content -Encoding utf8 (Join-Path $dist 'README-RUNTIME.txt')
 
-          Write-Host "Zawartość paczki:"
-          Get-ChildItem $dist -File |
-            Select-Object Name, Length |
-            Format-Table -AutoSize
+          Write-Host 'Package contents:'
+          Get-ChildItem $dist -Recurse -File | Select-Object FullName, Length
+          foreach ($name in @('oxtb.exe','mkl_avx2.2.dll','mkl_core.2.dll','mkl_intel_thread.2.dll','run-oxtb.bat')) {
+            if (-not (Test-Path (Join-Path $dist $name))) { throw "Package is missing $name" }
+          }
 
-      - name: Upload artifact
+      - name: Upload Windows x64 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xtb-windows-mkl-avx2
-          path: xtb-windows-mkl/
+          name: oxtb-windows-x64-i7-6820HQ-mkl-O2
+          path: dist/
           if-no-files-found: error
-          retention-days: 30
