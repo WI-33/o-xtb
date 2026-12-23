@@ -54,6 +54,13 @@ jobs:
           $env:PATH = "$root\bin;$env:PATH"
           $env:LIB = "$root\lib;$env:LIB"
           # test: compile, link static MKL + OpenMP, run
+          # Git for Windows also ships a link.exe (GNU coreutils): MSVC must come first
+          $msvcBin = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64'
+          if (-not (Test-Path "$msvcBin\link.exe")) { throw "MSVC link.exe not found in $msvcBin" }
+          $env:PATH = "$msvcBin;$env:PATH"
+          $msvcBin | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          Get-Command link.exe -All | ForEach-Object { Write-Host "link.exe: $($_.Source)" }
+
           $src = @(
             'program t',
             '  use omp_lib',
@@ -159,6 +166,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_Fortran_COMPILER=ifx `
             -DCMAKE_C_COMPILER=cl `
+            "-DCMAKE_LINKER=$((Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe') -replace '\\','/')" `
             '-DCMAKE_EXE_LINKER_FLAGS=/STACK:134217728 /RELEASE /INCREMENTAL:NO' `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
