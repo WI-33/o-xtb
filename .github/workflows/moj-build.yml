@@ -1,4 +1,4 @@
-# o-xtb dla i7-6820HQ: ifx + statyczny oneMKL; paczka z wymaganymi DLL obok oxtb.exe
+# o-xtb dla i7-6820HQ: ifx + statyczny oneMKL; jedyna DLL obok exe to libomp.dll
 name: Windows o-xtb MKL static (conda)
 
 on:
@@ -53,7 +53,7 @@ jobs:
           "INCLUDE=$env:INCLUDE" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           $env:PATH = "$root\bin;$env:PATH"
           $env:LIB = "$root\lib;$env:LIB"
-
+          # test: compile, link static MKL + OpenMP, run
           # Git for Windows also ships a link.exe (GNU coreutils): MSVC must come first
           $msvcBin = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64'
           if (-not (Test-Path "$msvcBin\link.exe")) { throw "MSVC link.exe not found in $msvcBin" }
@@ -170,7 +170,7 @@ jobs:
             '-DCMAKE_EXE_LINKER_FLAGS=/STACK:134217728 /RELEASE /INCREMENTAL:NO' `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
-            '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /fpp /D_WIN32 /QxCORE-AVX2 /heap-arrays /real-size:64 /libs:static /threads' `
+            '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /fpp /D_WIN32 /QxCORE-AVX2 /heap-arrays /real-size:64' `
             '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /D_WIN32 /arch:AVX2' `
             '-DOpenMP_Fortran_FLAGS=-Qiopenmp' `
             '-DOpenMP_Fortran_LIB_NAMES=libiomp5md' `
@@ -189,56 +189,37 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
           if (-not (Test-Path '.\build\oxtb.exe')) { throw 'build\oxtb.exe was not produced.' }
 
-      - name: Package oxtb.exe and resolve all non-system DLL dependencies
+      - name: Package oxtb.exe and check DLL dependencies
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item build\oxtb.exe dist -Force
-
-          # Zawsze kopiujemy libiomp5md.dll
-          $omp = Get-Item "$env:MKLROOT\bin\libiomp5md.dll"
-          if (-not $omp) { throw 'libiomp5md.dll not found.' }
-          Copy-Item $omp.FullName dist -Force
-
-          # Automatyczne wykrycie i skopiowanie kazdej wymaganej DLL ze srodowiska conda
-          $condaEnvRoot = 'C:\mm\envs\intel'
+          Copy-Item build\oxtb.exe dist
+          # copy every DLL that oxtb.exe (and those DLLs) take from the conda environment
           $queue = [System.Collections.Generic.Queue[string]]::new()
-          $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-          $queue.Enqueue((Resolve-Path 'dist\oxtb.exe').Path)
-
-          while ($queue.Count -gt 0) {
-            $currentBinary = $queue.Dequeue()
-            $deps = dumpbin /nologo /dependents $currentBinary |
+          $queue.Enqueue("$PWD\dist\oxtb.exe")
+          while ($queue.Count) {
+            $file = $queue.Dequeue()
+            $deps = dumpbin /nologo /dependents $file |
               ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' }
-
-            foreach ($dllName in $deps) {
-              if (-not $visited.Add($dllName)) { continue }
-              Write-Host "Dependency of $(Split-Path $currentBinary -Leaf): $dllName"
-
-              # Pomijamy systemowe DLL z katalogu Windows
-              if (Test-Path "$env:SystemRoot\System32\$dllName") { continue }
-
-              $foundDll = Get-ChildItem -Path $condaEnvRoot -Filter $dllName -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($foundDll) {
-                $destPath = Join-Path 'dist' $dllName
-                Copy-Item $foundDll.FullName $destPath -Force
-                Write-Host "  -> Copied from conda: $($foundDll.FullName)"
-                $queue.Enqueue((Resolve-Path $destPath).Path)
-              } else {
-                Write-Warning "  -> Non-system DLL '$dllName' not found in $condaEnvRoot!"
+            Write-Host "$(Split-Path $file -Leaf) -> $($deps -join ', ')"
+            foreach ($d in $deps) {
+              if ($d -match '^(api-ms-|ucrtbase|vcruntime)') { continue }
+              if ((Test-Path "$env:MKLROOT\bin\$d") -and -not (Test-Path "dist\$d")) {
+                Copy-Item "$env:MKLROOT\bin\$d" dist
+                $queue.Enqueue("$PWD\dist\$d")
               }
             }
           }
-
-          Write-Host 'Final dist/ contents:'
-          Get-ChildItem dist | Select-Object Name, Length
+          Get-ChildItem dist | ForEach-Object { Write-Host "packaged: $($_.Name)" }
+          $deps = dumpbin /nologo /dependents dist\oxtb.exe |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' }
+          $extra = $deps | Where-Object { $_ -match '^(mkl|libif|libmmd|svml|vcruntime|msvcp)' }
+          if ($extra) { throw "Unexpected DLL dependencies: $($extra -join ', ')" }
 
       - name: Check energies using only the packaged files
         env:
           OMP_NUM_THREADS: 4
           MKL_NUM_THREADS: 4
-          OMP_STACKSIZE: 64M
-          KMP_STACKSIZE: 64M
         run: |
           $ErrorActionPreference = 'Stop'
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
