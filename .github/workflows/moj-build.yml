@@ -46,8 +46,23 @@ jobs:
           "$root\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
           "MKLROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "LIB=$root\lib;$env:LIB" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          & "$root\bin\ifx.exe" /what
-          if ($LASTEXITCODE -ne 0) { throw 'ifx does not start.' }
+          $env:PATH = "$root\bin;$env:PATH"
+          $env:LIB = "$root\lib;$env:LIB"
+          # test: compile, link static MKL + OpenMP, run
+          $src = @(
+            'program t',
+            '  use omp_lib',
+            '  implicit none',
+            '  double precision, external :: dnrm2',
+            '  double precision :: x(2) = [3d0, 4d0]',
+            '  print *, dnrm2(2, x, 1), omp_get_max_threads()',
+            'end program'
+          )
+          $src | Set-Content -Encoding ascii ifxtest.f90
+          ifx /nologo /libs:static /threads /Qiopenmp ifxtest.f90 mkl_intel_lp64.lib mkl_intel_thread.lib mkl_core.lib
+          if ($LASTEXITCODE -ne 0) { throw 'ifx test build failed.' }
+          .\ifxtest.exe
+          if ($LASTEXITCODE -ne 0) { throw 'ifx test program failed.' }
 
       - name: Install CMake and Ninja
         run: |
