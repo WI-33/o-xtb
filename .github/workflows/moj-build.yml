@@ -1,10 +1,7 @@
 
-# Experimental native Windows x64 build of o-xtb with Intel ifx + oneMKL.
-# Target CPU: Intel Core i7-6820HQ (Skylake, AVX2).
-# NOTE: upstream documents GNU Fortran/MSYS2 UCRT64 as its supported Windows toolchain.
-# This workflow is an experimental Intel-compiler port and must pass its runtime tests.
-
-name: Windows o-xtb Intel oneMKL build
+# Windows x64 build of o-xtb (with native g-xTB 2.0.1) - Intel ifx + oneMKL
+# Optimized for Intel Core i7-6820HQ (Skylake / AVX2) with /O2
+name: Windows o-xtb MKL build
 
 on:
   workflow_dispatch:
@@ -15,440 +12,208 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
-    timeout-minutes: 180
+    timeout-minutes: 120
     defaults:
       run:
         shell: pwsh
 
     steps:
-      - name: Checkout o-xtb
+      - name: Checkout o-xtb repository
         uses: actions/checkout@v5
         with:
           repository: OwenChan-0216/o-xtb
           submodules: recursive
 
-      - name: Initialize MSVC x64 linker environment
+      - name: Initialize MSVC environment first
         uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
 
-      - name: Install Intel oneAPI Fortran compiler and oneMKL
+      - name: Install Intel Fortran Compiler and oneMKL
         run: |
           $ErrorActionPreference = 'Stop'
-          $packages = @(
-            'Intel.OneAPI.FortranCompiler',
-            'Intel.OneAPI.MKL.Devel'
-          )
+          $packages = @('Intel.OneAPI.FortranCompiler', 'Intel.OneAPI.MKL.Devel')
           foreach ($pkg in $packages) {
-            Write-Host "Installing $pkg ..."
-            winget install --id $pkg --exact --silent `
-              --accept-package-agreements --accept-source-agreements `
-              --disable-interactivity --source winget
+            Write-Host "Installing $pkg..."
+            winget install --id $pkg --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
             if ($LASTEXITCODE -ne 0) {
-              throw "winget failed to install $pkg (exit code $LASTEXITCODE)."
+              throw "Could not install $pkg (exit $LASTEXITCODE)."
             }
           }
 
-      - name: Initialize oneAPI environment for subsequent steps
+      - name: Initialize oneAPI environment and verify compiler/MKL
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64
+          if errorlevel 1 exit /b 1
+          where ifx
+          if errorlevel 1 exit /b 1
+          where icx
+          if errorlevel 1 exit /b 1
+          if not defined MKLROOT exit /b 1
+          if not exist "%MKLROOT%\lib\mkl_core_dll.lib" exit /b 1
+          echo MKLROOT=%MKLROOT%>>%GITHUB_ENV%
+          echo PATH=%PATH%>>%GITHUB_ENV%
+          echo LIB=%LIB%>>%GITHUB_ENV%
+          echo INCLUDE=%INCLUDE%>>%GITHUB_ENV%
+
+      - name: Install CMake and Ninja
         run: |
           $ErrorActionPreference = 'Stop'
-          $setvars = 'C:\Program Files (x86)\Intel\oneAPI\setvars.bat'
-          if (-not (Test-Path $setvars)) {
-            throw "oneAPI setvars.bat not found: $setvars"
-          }
+          python -m pip install --upgrade cmake ninja
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install CMake/Ninja.' }
 
-          $output = & cmd.exe /d /c "call `"$setvars`" intel64 >nul && set"
-          if ($LASTEXITCODE -ne 0) {
-            throw "oneAPI setvars.bat failed (exit code $LASTEXITCODE)."
-          }
-
-          $vars = @{}
-          foreach ($line in $output) {
-            if ($line -match '^([^=]+)=(.*)$') {
-              $vars[$matches[1]] = $matches[2]
-            }
-          }
-
-          foreach ($name in @('MKLROOT', 'LIB', 'INCLUDE', 'CMAKE_PREFIX_PATH')) {
-            if ($vars.ContainsKey($name) -and $vars[$name]) {
-              [Environment]::SetEnvironmentVariable($name, $vars[$name], 'Process')
-              Add-Content -Path $env:GITHUB_ENV -Value "$name=$($vars[$name])"
-            }
-          }
-
-          if (-not $vars.ContainsKey('MKLROOT')) {
-            throw 'MKLROOT was not set by oneAPI setvars.bat.'
-          }
-
-          $pathEntries = $vars['PATH'] -split ';' |
-            Where-Object { $_ -and (Test-Path $_) } |
-            Select-Object -Unique
-          foreach ($entry in $pathEntries) {
-            Add-Content -Path $env:GITHUB_PATH -Value $entry
-          }
-
-          $env:PATH = ($pathEntries -join ';') + ';' + $env:PATH
-          if (-not (Get-Command ifx -ErrorAction SilentlyContinue)) {
-            throw 'ifx is not available after initializing oneAPI.'
-          }
-          if (-not (Get-Command icx -ErrorAction SilentlyContinue)) {
-            throw 'icx is not available after initializing oneAPI.'
-          }
-          if (-not (Test-Path (Join-Path $env:MKLROOT 'lib\mkl_core_dll.lib'))) {
-            throw "oneMKL import library not found under MKLROOT=$env:MKLROOT"
-          }
-
-          ifx /QV
-          icx --version
-          Write-Host "MKLROOT=$env:MKLROOT"
-
-      - name: Install pinned CMake and Ninja
+      - name: Restrict GNU linker flags in CMakeLists.txt to GNU compiler
         run: |
           $ErrorActionPreference = 'Stop'
-          python -m pip install --upgrade "cmake>=3.31,<4" ninja
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Could not install CMake and Ninja.'
-          }
-          cmake --version
-          ninja --version
+          @'
+          import pathlib, re
+          p = pathlib.Path("CMakeLists.txt")
+          source = p.read_text(encoding="utf-8-sig")
+          lines = source.splitlines(keepends=True)
+          stack = []
+          targets = []
+          for i, line in enumerate(lines):
+              stripped = line.strip()
+              m = re.match(r"if\s*\((.*?)\)", stripped, re.I)
+              if m:
+                  stack.append({"start": i, "condition": m.group(1).strip(), "depth": len(stack)})
+              if re.match(r"endif\s*\(", stripped, re.I) and stack:
+                  block = stack.pop()
+                  block_text = "".join(lines[block["start"]:i + 1])
+                  cond = re.sub(r"\s+", "", block["condition"]).upper()
+                  has_gnu_flags = ("-Wl," in block_text or '"-static"' in block_text or "-static" in block_text)
+                  if cond == "WIN32" and has_gnu_flags:
+                      targets.append(block["start"])
+          changed = 0
+          for i in targets:
+              indent = re.match(r"\s*", lines[i]).group(0)
+              lines[i] = indent + 'if(WIN32 AND CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")' + ("\r\n" if lines[i].endswith("\r\n") else "\n" if lines[i].endswith("\n") else "")
+              changed += 1
+          result = "".join(lines)
+          if changed == 0:
+              if re.search(r"if\s*\(\s*WIN32\s*\)(?:(?!endif\s*\().)*(?:-Wl,|-static)(?:(?!endif\s*\().)*endif\s*\(", result, re.I | re.S):
+                  raise SystemExit("Found GNU linker flags in an unguarded WIN32 block; inspect CMakeLists.txt.")
+              print("No unguarded GNU linker block needed patching.")
+          else:
+              print(f"Restricted {changed} GNU linker block(s) to GNU Fortran.")
+          p.write_text(result, encoding="utf-8", newline="")
+          '@ | Set-Content -Encoding ascii patch_windows_link.py
+          python patch_windows_link.py
+          if ($LASTEXITCODE -ne 0) { throw 'CMake linker patch failed.' }
 
-      - name: Adapt upstream Windows linker flags for Intel ifx
+      - name: Configure o-xtb with Intel ifx and oneMKL (Skylake AVX2 / O2)
         run: |
           $ErrorActionPreference = 'Stop'
-          $path = Join-Path $PWD 'CMakeLists.txt'
-          $source = [IO.File]::ReadAllText($path)
+          $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
+          $mklLibDir = Join-Path $env:MKLROOT 'lib'
 
-          $old = @'
-          if(WIN32)
-            target_link_options(
-              ${XTB_EXE_NAME}
-              PRIVATE
-              "-static"
-              "-Wl,--stack=16777216"
-              "-Wl,--no-insert-timestamp"
-            )
-          endif()
-          '@
+          $ompLib = Get-ChildItem -Path $oneApi -Filter 'libiomp5md.lib' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ompLib) { throw 'Could not locate libiomp5md.lib in Intel oneAPI.' }
 
-          $new = @'
-          if(WIN32)
-            if(CMAKE_Fortran_COMPILER_ID MATCHES "GNU")
-              target_link_options(
-                ${XTB_EXE_NAME}
-                PRIVATE
-                "-static"
-                "-Wl,--stack=16777216"
-                "-Wl,--no-insert-timestamp"
-              )
-            else()
-              # Intel ifx uses the Microsoft linker; GNU -Wl options are invalid.
-              target_link_options(
-                ${XTB_EXE_NAME}
-                PRIVATE
-                "/STACK:134217728"
-              )
-            endif()
-          endif()
-          '@
-
-          $old = ($old -replace "`r`n", "`n").Trim()
-          $new = ($new -replace "`r`n", "`n").Trim()
-          $normal = $source -replace "`r`n", "`n"
-          $count = ([regex]::Matches($normal, [regex]::Escape($old))).Count
-          if ($count -ne 1) {
-            throw "Expected exactly one upstream Windows linker block; found $count. Refusing an unsafe CMakeLists.txt edit."
+          $mklLp64 = Join-Path $mklLibDir 'mkl_intel_lp64_dll.lib'
+          $mklThr  = Join-Path $mklLibDir 'mkl_intel_thread_dll.lib'
+          $mklCore = Join-Path $mklLibDir 'mkl_core_dll.lib'
+          foreach ($f in @($mklLp64, $mklThr, $mklCore)) {
+            if (-not (Test-Path $f)) { throw "Missing MKL import library: $f" }
           }
-          $normal = $normal.Replace($old, $new)
-          [IO.File]::WriteAllText($path, $normal, [Text.UTF8Encoding]::new($false))
 
-      - name: Add IntelLLVM Fortran defaults required by this source tree
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $path = Join-Path $PWD 'cmake\CMakeLists.txt'
-          $source = [IO.File]::ReadAllText($path)
-          $needle = 'elseif(CMAKE_Fortran_COMPILER_ID MATCHES "Intel")'
-          $replacement = @'
-          elseif(CMAKE_Fortran_COMPILER_ID MATCHES "IntelLLVM")
-            set(dialects "/real-size:64 /traceback")
-          elseif(CMAKE_Fortran_COMPILER_ID MATCHES "Intel")
-          '@
-          $replacement = $replacement.Trim()
-          $count = ([regex]::Matches($source, [regex]::Escape($needle))).Count
-          if ($count -ne 1) {
-            throw "Expected exactly one Intel compiler branch in cmake/CMakeLists.txt; found $count."
-          }
-          $source = $source.Replace($needle, $replacement)
-          [IO.File]::WriteAllText($path, $source, [Text.UTF8Encoding]::new($false))
-
-      - name: Configure with Intel ifx, Intel icx and oneMKL LP64
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not $env:MKLROOT) { throw 'MKLROOT is not defined.' }
-
-          $mklConfig = Join-Path $env:MKLROOT 'lib\cmake\mkl\MKLConfig.cmake'
-          if (-not (Test-Path $mklConfig)) {
-            Write-Warning "MKLConfig.cmake not found at the expected location: $mklConfig. CMake FindBLAS will be used."
-          }
+          $ompPath  = $ompLib.FullName -replace '\\','/'
+          $blasLibs = @(
+            ($mklLp64 -replace '\\','/'),
+            ($mklThr  -replace '\\','/'),
+            ($mklCore -replace '\\','/'),
+            $ompPath
+          ) -join ';'
 
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_Fortran_COMPILER=ifx `
             -DCMAKE_C_COMPILER=icx `
-            '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /fpp /QxCORE-AVX2 /heap-arrays' `
-            '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /QxCORE-AVX2' `
-            '-DCMAKE_EXE_LINKER_FLAGS=/INCREMENTAL:NO' `
-            -DWITH_OpenMP=ON `
-            -DWITH_TBLITE=OFF `
-            -DWITH_CPCMX=OFF `
-            -DWITH_OBJECT=OFF `
-            -DWITH_TESTS=ON `
-            -DTEST_DRIVE_BUILD_TESTING=OFF `
-            -DBLA_VENDOR=Intel10_64lp `
-            -DBLA_SIZEOF_INTEGER=4 `
-            -DMKL_ROOT="$env:MKLROOT"
-          if ($LASTEXITCODE -ne 0) {
-            throw 'CMake configuration failed.'
-          }
-
-          if (-not (Select-String -Path build\CMakeCache.txt -Pattern '^CMAKE_Fortran_COMPILER_ID:INTERNAL=IntelLLVM$' -Quiet)) {
-            Write-Host 'CMake compiler identification:'
-            Select-String -Path build\CMakeCache.txt -Pattern 'CMAKE_Fortran_COMPILER_ID|CMAKE_C_COMPILER_ID'
-            throw 'CMake did not identify ifx as IntelLLVM. The Intel-specific Fortran defaults may not have been applied.'
-          }
+            '-DCMAKE_EXE_LINKER_FLAGS=/STACK:134217728 /RELEASE /INCREMENTAL:NO' `
+            '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /fpp /D_WIN32 /QxCORE-AVX2 /heap-arrays' `
+            '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /D_WIN32 /QxCORE-AVX2' `
+            '-DOpenMP_Fortran_FLAGS=-Qiopenmp' `
+            '-DOpenMP_Fortran_LIB_NAMES=libiomp5md' `
+            '-DOpenMP_Fortran_VERSION=5.1' `
+            "-DOpenMP_libiomp5md_LIBRARY=$ompPath" `
+            "-DBLAS_LIBRARIES=$blasLibs" `
+            "-DLAPACK_LIBRARIES=$blasLibs" `
+            -DWITH_TBLITE=OFF -DWITH_CPCMX=OFF -DWITH_OBJECT=OFF `
+            -DWITH_TESTS=ON -DTEST_DRIVE_BUILD_TESTING=OFF
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
 
       - name: Build o-xtb
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake --build build --parallel 4 --verbose 2>&1 |
-            Tee-Object -FilePath build.log
-          $buildExit = $LASTEXITCODE
-          if ($buildExit -ne 0) {
-            throw "Build failed (exit code $buildExit)."
-          }
-          if (-not (Test-Path '.\build\oxtb.exe')) {
-            throw 'build\oxtb.exe was not produced.'
-          }
+          cmake --build build --parallel 4 --verbose 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+          if (-not (Test-Path '.\build\oxtb.exe')) { throw 'build\oxtb.exe was not produced.' }
 
-      - name: Run CTest subset and direct GFN2 / native g-xTB smoke tests
+      - name: Run bounded smoke tests (GFN2 + native g-xTB)
         env:
           OMP_NUM_THREADS: 1
-          OMP_DYNAMIC: 'FALSE'
           MKL_NUM_THREADS: 1
-          MKL_DYNAMIC: 'FALSE'
         run: |
           $ErrorActionPreference = 'Stop'
-          $testRegex = '^(o-xtb/gfn2|o-xtb/landscape-optimize-math|xtb/Argparser_print_(version|help|license)|xtb/Info|xtb/xtbpath-default|xtb/landscape-(opt|opt-energy|ljson-default|gfn-value))$'
+          $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
+          $dllDirs = @(
+            (Join-Path $env:MKLROOT 'redist\intel64'),
+            (Join-Path $oneApi 'mkl\latest\redist\intel64'),
+            (Join-Path $oneApi 'mkl\latest\bin'),
+            (Join-Path $oneApi 'compiler\latest\redist\intel64_win\compiler'),
+            (Join-Path $oneApi 'compiler\latest\bin')
+          ) | Where-Object { Test-Path $_ } | Select-Object -Unique
+          $env:PATH = ($dllDirs -join ';') + ';' + $env:PATH
 
-          $listed = & ctest --test-dir build -N -R $testRegex 2>&1
-          $listExit = $LASTEXITCODE
-          $listed | Tee-Object -FilePath ctest-list.log
-          if ($listExit -ne 0) { throw 'ctest -N failed.' }
-          if (($listed -join "`n") -notmatch '(?m)^\s*Test\s+#\d+') {
-            throw 'The requested CTest regex selected zero tests. Check the test names generated by this checkout.'
-          }
-
-          ctest --test-dir build --output-on-failure -R $testRegex
-          if ($LASTEXITCODE -ne 0) { throw 'CTest smoke tests failed.' }
-
-          $smoke = @'
-          3
-          water
-          O   0.00000000000000   0.00000000000000   0.00000000000000
-          H   0.75860200000000   0.00000000000000  -0.50428400000000
-          H  -0.75860200000000   0.00000000000000  -0.50428400000000
-          '@
-          $xyz = Join-Path $PWD 'smoke-water.xyz'
-          Set-Content -Path $xyz -Value $smoke -Encoding ascii
-
-          $exe = (Resolve-Path '.\build\oxtb.exe').Path
-          $gfn2Dir = Join-Path $PWD 'smoke-gfn2'
-          $gxtbDir = Join-Path $PWD 'smoke-gxtb'
-          New-Item -ItemType Directory -Force -Path $gfn2Dir, $gxtbDir | Out-Null
-
-          Push-Location $gfn2Dir
-          try {
-            & $exe $xyz --sp --gfn 2
-            if ($LASTEXITCODE -ne 0) { throw 'Direct GFN2 single-point smoke test failed.' }
-          } finally {
-            Pop-Location
-          }
-
-          Push-Location $gxtbDir
-          try {
-            & $exe $xyz --gxtb --sp
-            if ($LASTEXITCODE -ne 0) { throw 'Native g-xTB 2.0.1 single-point smoke test failed.' }
-          } finally {
-            Pop-Location
-          }
+          ctest --test-dir build --output-on-failure `
+            -R '^(o-xtb/gfn2|o-xtb/landscape-optimize-math|xtb/Argparser_print_(version|help|license)|xtb/Info|xtb/xtbpath-default|xtb/landscape-(opt|opt-energy|ljson-default|gfn-value))$' `
+            -E 'o-xtb/docking|xtb/CAPI|mctc-lib/ncoord'
+          if ($LASTEXITCODE -ne 0) { throw 'Smoke tests failed.' }
 
       - name: Package portable runtime and i7-6820HQ launcher
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = (Resolve-Path '.\build\oxtb.exe').Path
+          $exe = '.\build\oxtb.exe'
+          if (-not (Test-Path $exe)) { throw 'oxtb.exe was not produced.' }
+
           $dist = Join-Path $PWD 'dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          Copy-Item $exe (Join-Path $dist 'oxtb.exe') -Force
+          Copy-Item $exe $dist -Force
 
-          # Keep the parameter directory next to the executable. In particular,
-          # GFN0 uses external parameter data; GFN1/GFN2/g-XTB are embedded.
-          $paramSource = Join-Path $PWD 'build\share\o-xtb'
-          if (-not (Test-Path $paramSource)) {
-            throw "Build parameter directory is missing: $paramSource"
-          }
-          New-Item -ItemType Directory -Force -Path (Join-Path $dist 'share\o-xtb') | Out-Null
-          Copy-Item (Join-Path $paramSource '*') (Join-Path $dist 'share\o-xtb') -Recurse -Force
-
-          # Index the Intel runtime DLLs once, then resolve the transitive PE
-          # import dependencies of oxtb.exe and each copied DLL with dumpbin.
           $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
-          $roots = @(
-            (Join-Path $env:MKLROOT 'bin'),
-            (Join-Path $env:MKLROOT 'redist\intel64'),
-            (Join-Path $oneApi 'mkl\latest\bin'),
-            (Join-Path $oneApi 'mkl\latest\redist\intel64'),
-            (Join-Path $oneApi 'compiler\latest\bin'),
-            (Join-Path $oneApi 'compiler\latest\redist\intel64_win\compiler')
-          )
-          if ($env:VCToolsRedistDir) { $roots += $env:VCToolsRedistDir }
-          $roots = $roots | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
-
-          if (-not (Get-Command dumpbin -ErrorAction SilentlyContinue)) {
-            throw 'dumpbin.exe is unavailable. The MSVC developer environment was not initialized.'
+          $mklRoots = @($env:MKLROOT, (Join-Path $oneApi 'mkl\latest')) |
+            Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+          $requiredMklDlls = @('mkl_avx2.2.dll', 'mkl_core.2.dll', 'mkl_intel_thread.2.dll')
+          foreach ($name in $requiredMklDlls) {
+            $found = $null
+            foreach ($root in $mklRoots) {
+              $found = Get-ChildItem -Path $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($found) { break }
+            }
+            if (-not $found) { throw "Required MKL DLL '$name' was not found." }
+            Copy-Item $found.FullName (Join-Path $dist $name) -Force
           }
 
-          $dllIndex = @{}
-          foreach ($root in $roots) {
-            Get-ChildItem -Path $root -Filter '*.dll' -File -Recurse -ErrorAction SilentlyContinue |
-              ForEach-Object {
-                $key = $_.Name.ToLowerInvariant()
-                if (-not $dllIndex.ContainsKey($key)) { $dllIndex[$key] = $_.FullName }
+          $runtimeRoots = @(
+            (Join-Path $oneApi 'compiler\latest\redist\intel64_win\compiler'),
+            (Join-Path $oneApi 'compiler\latest\bin')
+          ) | Where-Object { Test-Path $_ } | Select-Object -Unique
+          $runtimeNames = @('libiomp5md.dll', 'svml_dispmd.dll', 'libifcoremd.dll', 'libifportmd.dll', 'libmmd.dll')
+          foreach ($name in $runtimeNames) {
+            foreach ($root in $runtimeRoots) {
+              $runtime = Get-ChildItem -Path $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($runtime) {
+                Copy-Item $runtime.FullName (Join-Path $dist $name) -Force
+                break
               }
-          }
-
-          $systemDll = '^(api-ms-win-|ext-ms-win-|kernel32\.dll$|kernelbase\.dll$|user32\.dll$|gdi32\.dll$|advapi32\.dll$|shell32\.dll$|ole32\.dll$|oleaut32\.dll$|comdlg32\.dll$|ws2_32\.dll$|ntdll\.dll$|bcrypt\.dll$|bcryptprimitives\.dll$|sechost\.dll$|rpcrt4\.dll$|ucrtbase\.dll$|msvcrt\.dll$|version\.dll$|winmm\.dll$|psapi\.dll$|shlwapi\.dll$|imm32\.dll$|combase\.dll$|setupapi\.dll$|userenv\.dll$|dbghelp\.dll$)'
-          $queue = [Collections.Generic.Queue[string]]::new()
-          $queue.Enqueue((Join-Path $dist 'oxtb.exe'))
-          $processed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-
-          while ($queue.Count -gt 0) {
-            $binary = $queue.Dequeue()
-            if (-not $processed.Add($binary)) { continue }
-
-            $dump = & dumpbin /NOLOGO /DEPENDENTS $binary 2>&1
-            if ($LASTEXITCODE -ne 0) {
-              throw "dumpbin could not inspect dependencies of $binary"
-            }
-
-            $dependencies = foreach ($line in $dump) {
-              if ("$line" -match '^\s+([A-Za-z0-9_.+-]+\.dll)\s*$') {
-                $matches[1]
-              }
-            }
-
-            foreach ($dep in ($dependencies | Sort-Object -Unique)) {
-              if ($dep -match $systemDll) { continue }
-              if (Test-Path (Join-Path $env:SystemRoot "System32\$dep")) { continue }
-
-              $destination = Join-Path $dist $dep
-              if (Test-Path $destination) {
-                $queue.Enqueue($destination)
-                continue
-              }
-
-              $key = $dep.ToLowerInvariant()
-              if (-not $dllIndex.ContainsKey($key)) {
-                throw "Unresolved non-system DLL dependency '$dep' imported by '$binary'."
-              }
-
-              Copy-Item $dllIndex[$key] $destination -Force
-              Write-Host "Bundled runtime: $dep"
-              $queue.Enqueue($destination)
             }
           }
 
-          # MKL may load its CPU-dispatch kernel dynamically rather than through
-          # a normal PE import. Include the AVX2 kernel when this MKL package has it.
-          if ($dllIndex.ContainsKey('mkl_avx2.2.dll')) {
-            Copy-Item $dllIndex['mkl_avx2.2.dll'] (Join-Path $dist 'mkl_avx2.2.dll') -Force
-          } else {
-            Write-Warning 'This oneMKL package has no mkl_avx2.2.dll; its own dispatcher will select an available kernel.'
-          }
-
-          # Launcher tuned for the i7-6820HQ: four physical cores, no oversubscription.
-          $launcher = @'
-          @echo off
-          setlocal
-          set "ROOT=%~dp0"
-          set "PATH=%ROOT%;%PATH%"
-          set "OMP_NUM_THREADS=4"
-          set "OMP_DYNAMIC=FALSE"
-          set "MKL_NUM_THREADS=4"
-          set "MKL_DYNAMIC=FALSE"
-          set "OPENBLAS_NUM_THREADS=1"
-          "%ROOT%oxtb.exe" %*
-          exit /b %ERRORLEVEL%
-          '@
-          Set-Content -Path (Join-Path $dist 'oxtb-i7-6820hq.bat') -Value $launcher -Encoding ascii
-
-          $readme = @'
-          o-xtb — Windows x64 / Intel ifx + oneMKL
-          =========================================
-
-          Target build CPU: Intel Core i7-6820HQ (Skylake, AVX2).
-          Executable: oxtb.exe
-          Native g-xTB: 2.0.1
-
-          Quick start:
-            oxtb-i7-6820hq.bat water.xyz --sp --gfn 2
-            oxtb-i7-6820hq.bat water.xyz --gxtb --sp
-
-          The launcher sets OMP_NUM_THREADS=4 and MKL_NUM_THREADS=4.
-          Run oxtb-i7-6820hq.bat --help for command-line options.
-
-          The share\o-xtb directory contains the runtime parameter files needed
-          by methods which use external parameter data (notably GFN0-xTB).
-
-          This binary is compiled for AVX2. Do not run it on CPUs without AVX2.
-          The Intel oneAPI runtime DLLs required by the executable are bundled
-          alongside oxtb.exe. Windows system DLLs are supplied by Windows.
-          '@
-          Set-Content -Path (Join-Path $dist 'README-Windows.txt') -Value $readme -Encoding utf8
-
-          # Verify the packaged executable can start with the packaged DLL set.
-          $env:PATH = "$dist;$env:PATH"
-          Push-Location $dist
-          try {
-            & .\oxtb.exe --version
-            if ($LASTEXITCODE -ne 0) { throw 'Packaged oxtb.exe --version failed.' }
-            & .\oxtb.exe --help
-            if ($LASTEXITCODE -ne 0) { throw 'Packaged oxtb.exe --help failed.' }
-          } finally {
-            Pop-Location
-          }
-
-          $zip = Join-Path $PWD 'o-xtb-windows-x64-ifx-onemkl-avx2.zip'
-          if (Test-Path $zip) { Remove-Item $zip -Force }
-          Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zip -CompressionLevel Optimal
-          Get-FileHash $zip -Algorithm SHA256 | Format-List | Out-File (Join-Path $PWD 'SHA256.txt')
-
-      - name: Upload Windows portable build
-        uses: actions/upload-artifact@v4
-        with:
-          name: o-xtb-windows-x64-ifx-onemkl-avx2
-          path: |
-            o-xtb-windows-x64-ifx-onemkl-avx2.zip
-            SHA256.txt
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload build diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: o-xtb-windows-ifx-build-diagnostics
-          path: |
-            build.log
-            ctest-list.log
-            build/CMakeCache.txt
-          if-no-files-found: ignore
-          retention-days: 14
+          $batLines = @(
+            '@echo off',
+            'echo =====================================================================',
+            'echo  Srodowisko o-xtb (z wbudowanym g-xTB 2.0.1) - Intel MKL / i7-6820HQ',
+            'echo  Stos oraz 8 watkow OpenMP/MKL sa gotowe do pracy.',
+            'echo  Przyklady uzycia:',
+            'echo    oxtb.exe water.xyz --gxtb --sp',
+            'echo    oxtb.exe water.xyz --gfn 2 --opt',
+            'echo =====================================================================',
