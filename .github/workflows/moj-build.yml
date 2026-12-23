@@ -46,20 +46,26 @@ jobs:
           "$root\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
           "MKLROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "LIB=$root\lib;$env:LIB" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          # Fortran modules (omp_lib.mod): conda activation is skipped, so set INCLUDE here
+          $comp = 'C:\mm\envs\intel\opt\compiler\include'
+          if (-not (Test-Path "$comp\intel64\omp_lib.mod")) { throw 'omp_lib.mod not found.' }
+          $env:INCLUDE = "$comp\intel64;$comp;$env:INCLUDE"
+          "INCLUDE=$env:INCLUDE" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           $env:PATH = "$root\bin;$env:PATH"
           $env:LIB = "$root\lib;$env:LIB"
           # test: compile, link static MKL + OpenMP, run
           $src = @(
             'program t',
             '  use omp_lib',
+            '  use ifport, only : isatty',
             '  implicit none',
             '  double precision, external :: dnrm2',
             '  double precision :: x(2) = [3d0, 4d0]',
-            '  print *, dnrm2(2, x, 1), omp_get_max_threads()',
+            '  print *, dnrm2(2, x, 1), omp_get_max_threads(), isatty(6)',
             'end program'
           )
           $src | Set-Content -Encoding ascii ifxtest.f90
-          ifx /nologo /libs:static /threads /Qiopenmp ifxtest.f90 mkl_intel_lp64.lib mkl_intel_thread.lib mkl_core.lib
+          ifx /nologo /libs:static /threads /Qiopenmp ifxtest.f90 mkl_intel_lp64.lib mkl_intel_thread.lib mkl_core.lib libifport.lib
           if ($LASTEXITCODE -ne 0) { throw 'ifx test build failed.' }
           .\ifxtest.exe
           if ($LASTEXITCODE -ne 0) { throw 'ifx test program failed.' }
@@ -109,6 +115,22 @@ jobs:
           python patch_windows_link.py
           if ($LASTEXITCODE -ne 0) { throw 'CMake linker patch failed.' }
 
+          @'
+          import pathlib
+          def patch(path, old, new):
+              p = pathlib.Path(path)
+              text = p.read_text(encoding="utf-8")
+              if text.count(old) != 1:
+                  raise SystemExit(f"{path}: expected exactly one match for {old!r}")
+              p.write_text(text.replace(old, new), encoding="utf-8")
+          # ifx 2025.3.2 crashes (internal compiler error) on this collapse(2) loop
+          patch("src/generate_wsc.f90", "!$omp do collapse(2) schedule(dynamic,32)", "!$omp do schedule(dynamic)")
+          # -axAVX2 and -r8 are Linux spellings of ifx options
+          patch("cmake/CMakeLists.txt", 'set(dialects "-axAVX2 -r8 -traceback")', 'set(dialects "/real-size:64 /traceback")')
+          '@ | Set-Content -Encoding ascii patch_ifx.py
+          python patch_ifx.py
+          if ($LASTEXITCODE -ne 0) { throw 'ifx source patch failed.' }
+
       - name: Configure o-xtb with Intel ifx and oneMKL (Skylake AVX2 / O2)
         run: |
           $ErrorActionPreference = 'Stop'
@@ -129,7 +151,8 @@ jobs:
             ($mklLp64 -replace '\\','/'),
             ($mklThr  -replace '\\','/'),
             ($mklCore -replace '\\','/'),
-            $ompPath
+            $ompPath,
+            ((Join-Path $mklLibDir 'libifport.lib') -replace '\\','/')
           ) -join ';'
 
           cmake -S . -B build -G Ninja `
@@ -138,6 +161,7 @@ jobs:
             -DCMAKE_C_COMPILER=cl `
             '-DCMAKE_EXE_LINKER_FLAGS=/STACK:134217728 /RELEASE /INCREMENTAL:NO' `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
             '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /fpp /D_WIN32 /QxCORE-AVX2 /heap-arrays /real-size:64' `
             '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /D_WIN32 /arch:AVX2' `
             '-DOpenMP_Fortran_FLAGS=-Qiopenmp' `
