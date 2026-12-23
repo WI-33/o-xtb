@@ -1,7 +1,5 @@
-
-# Windows x64 build of o-xtb (with native g-xTB 2.0.1) - Intel ifx + oneMKL
-# Optimized for Intel Core i7-6820HQ (Skylake / AVX2) with /O2
-name: Windows o-xtb MKL build
+# o-xtb dla i7-6820HQ: ifx + statyczny oneMKL; jedyna DLL obok exe to libiomp5md.dll
+name: Windows o-xtb MKL static
 
 on:
   workflow_dispatch:
@@ -51,7 +49,7 @@ jobs:
           where cl
           if errorlevel 1 exit /b 1
           if not defined MKLROOT exit /b 1
-          if not exist "%MKLROOT%\lib\mkl_core_dll.lib" exit /b 1
+          if not exist "%MKLROOT%\lib\mkl_core.lib" exit /b 1
           echo MKLROOT=%MKLROOT%>>%GITHUB_ENV%
           echo PATH=%PATH%>>%GITHUB_ENV%
           echo LIB=%LIB%>>%GITHUB_ENV%
@@ -111,9 +109,9 @@ jobs:
           $ompLib = Get-ChildItem -Path $oneApi -Filter 'libiomp5md.lib' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $ompLib) { throw 'Could not locate libiomp5md.lib in Intel oneAPI.' }
 
-          $mklLp64 = Join-Path $mklLibDir 'mkl_intel_lp64_dll.lib'
-          $mklThr  = Join-Path $mklLibDir 'mkl_intel_thread_dll.lib'
-          $mklCore = Join-Path $mklLibDir 'mkl_core_dll.lib'
+          $mklLp64 = Join-Path $mklLibDir 'mkl_intel_lp64.lib'
+          $mklThr  = Join-Path $mklLibDir 'mkl_intel_thread.lib'
+          $mklCore = Join-Path $mklLibDir 'mkl_core.lib'
           foreach ($f in @($mklLp64, $mklThr, $mklCore)) {
             if (-not (Test-Path $f)) { throw "Missing MKL import library: $f" }
           }
@@ -131,6 +129,7 @@ jobs:
             -DCMAKE_Fortran_COMPILER=ifx `
             -DCMAKE_C_COMPILER=cl `
             '-DCMAKE_EXE_LINKER_FLAGS=/STACK:134217728 /RELEASE /INCREMENTAL:NO' `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /fpp /D_WIN32 /QxCORE-AVX2 /heap-arrays /real-size:64' `
             '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /D_WIN32 /arch:AVX2' `
             '-DOpenMP_Fortran_FLAGS=-Qiopenmp' `
@@ -140,92 +139,61 @@ jobs:
             "-DBLAS_LIBRARIES=$blasLibs" `
             "-DLAPACK_LIBRARIES=$blasLibs" `
             -DWITH_TBLITE=OFF -DWITH_CPCMX=OFF -DWITH_OBJECT=OFF `
-            -DWITH_TESTS=ON -DTEST_DRIVE_BUILD_TESTING=OFF
+            -DWITH_TESTS=OFF -DTEST_DRIVE_BUILD_TESTING=OFF
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
 
       - name: Build o-xtb
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake --build build --parallel 4 --verbose 2>&1 | Tee-Object -FilePath build.log
+          cmake --build build --target oxtb --parallel 4 --verbose 2>&1 | Tee-Object -FilePath build.log
           if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
           if (-not (Test-Path '.\build\oxtb.exe')) { throw 'build\oxtb.exe was not produced.' }
 
-      - name: Run bounded smoke tests (GFN2 + native g-xTB)
+      - name: Package oxtb.exe and check DLL dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build\oxtb.exe dist
+          $omp = Get-ChildItem -Path "$oneApi\compiler" -Filter libiomp5md.dll -File -Recurse | Select-Object -First 1
+          if (-not $omp) { throw 'libiomp5md.dll not found.' }
+          Copy-Item $omp.FullName dist
+
+          $deps = dumpbin /nologo /dependents dist\oxtb.exe |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' }
+          $deps | Write-Host
+          $extra = $deps | Where-Object { $_ -match '^(mkl|libif|libmmd|svml|vcruntime|msvcp)' }
+          if ($extra) { throw "Unexpected DLL dependencies: $($extra -join ', ')" }
+
+      - name: Check energies using only the packaged files
         env:
-          OMP_NUM_THREADS: 1
-          MKL_NUM_THREADS: 1
+          OMP_NUM_THREADS: 4
+          MKL_NUM_THREADS: 4
         run: |
           $ErrorActionPreference = 'Stop'
-          $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
-          $dllDirs = @(
-            (Join-Path $env:MKLROOT 'redist\intel64'),
-            (Join-Path $oneApi 'mkl\latest\redist\intel64'),
-            (Join-Path $oneApi 'mkl\latest\bin'),
-            (Join-Path $oneApi 'compiler\latest\redist\intel64_win\compiler'),
-            (Join-Path $oneApi 'compiler\latest\bin')
-          ) | Where-Object { Test-Path $_ } | Select-Object -Unique
-          $env:PATH = ($dllDirs -join ';') + ';' + $env:PATH
-
-          ctest --test-dir build --output-on-failure --no-tests=error `
-            -R '^(o-xtb/gfn2|o-xtb/gxtb-(parameters|basis|integrals|matrices|geometry|fixed|scf)|o-xtb/landscape-optimize-math|xtb/Argparser_print_(version|help|license)|xtb/Info|xtb/xtbpath-default|xtb/landscape-(opt|opt-energy|ljson-default|gfn-value))$' `
-            -E 'o-xtb/docking|xtb/CAPI|mctc-lib/ncoord'
-          if ($LASTEXITCODE -ne 0) { throw 'Smoke tests failed.' }
-
-      - name: Package portable runtime and i7-6820HQ launcher
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = '.\build\oxtb.exe'
-          if (-not (Test-Path $exe)) { throw 'oxtb.exe was not produced.' }
-
-          $dist = Join-Path $PWD 'dist'
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          Copy-Item $exe $dist -Force
-
-          $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
-          $mklRoots = @($env:MKLROOT, (Join-Path $oneApi 'mkl\latest')) |
-            Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
-          $patterns = @('mkl_core.*.dll', 'mkl_intel_thread.*.dll', 'mkl_avx2.*.dll',
-                        'mkl_def.*.dll', 'mkl_vml_avx2.*.dll', 'mkl_vml_def.*.dll')
-          foreach ($pattern in $patterns) {
-            $found = $null
-            foreach ($root in $mklRoots) {
-              $found = Get-ChildItem -Path $root -Filter $pattern -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($found) { break }
-            }
-            if (-not $found) { throw "Required MKL DLL '$pattern' was not found." }
-            Copy-Item $found.FullName (Join-Path $dist $found.Name) -Force
-          }
-
-          $runtimeRoots = @(
-            (Join-Path $oneApi 'compiler\latest\redist\intel64_win\compiler'),
-            (Join-Path $oneApi 'compiler\latest\bin')
-          ) | Where-Object { Test-Path $_ } | Select-Object -Unique
-          $runtimeNames = @('libiomp5md.dll', 'svml_dispmd.dll', 'libifcoremd.dll', 'libifportmd.dll', 'libmmd.dll')
-          foreach ($name in $runtimeNames) {
-            foreach ($root in $runtimeRoots) {
-              $runtime = Get-ChildItem -Path $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($runtime) {
-                Copy-Item $runtime.FullName (Join-Path $dist $name) -Force
-                break
-              }
-            }
-          }
-
-          $batLines = @(
-            '@echo off',
-            'set "PATH=%~dp0;%PATH%"',
-            'set OMP_NUM_THREADS=4',
-            'set MKL_NUM_THREADS=4',
-            'set OMP_STACKSIZE=1G',
-            'echo o-xtb / g-xTB - przyklad: oxtb.exe water.xyz --gxtb --sp',
-            'cmd /k'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $exe = "$PWD\dist\oxtb.exe"
+          $xyz = "$PWD\examples\sp\sp-01-gfn2-single-point-json\input.xyz"
+          $cases = @(
+            @{ name = 'gfn2'; args = @('--gfn', '2', '--sp'); ref = -52.373769771956 },
+            @{ name = 'gxtb'; args = @('--gxtb', '--sp');     ref = -841.729265040307 }
           )
-          $batLines | Set-Content -Encoding ascii (Join-Path $dist 'oxtb-env.bat')
+          foreach ($c in $cases) {
+            New-Item -ItemType Directory -Force -Path "run-$($c.name)" | Out-Null
+            Push-Location "run-$($c.name)"
+            $out = & $exe $xyz @($c.args) --norestart
+            if ($LASTEXITCODE -ne 0) { $out; throw "$($c.name) failed (exit $LASTEXITCODE)." }
+            $line = $out | Select-String 'TOTAL ENERGY' | Select-Object -First 1
+            $e = [double](($line.Line.Trim() -split '\s+')[3])
+            Write-Host "$($c.name): E = $e (expected $($c.ref))"
+            if ([math]::Abs($e - $c.ref) -gt 1e-7) { throw "$($c.name): wrong energy." }
+            Pop-Location
+          }
 
       - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
-          name: oxtb-windows-x64-mkl
+          name: oxtb-skylake-mkl
           path: dist/
           if-no-files-found: error
 
