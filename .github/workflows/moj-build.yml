@@ -24,6 +24,9 @@ jobs:
           repository: OwenChan-0216/o-xtb
           submodules: recursive
 
+      - name: Initialize MSVC environment first
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Install Intel oneAPI HPC Toolkit
         run: |
           $ErrorActionPreference = 'Stop'
@@ -51,8 +54,7 @@ jobs:
           python -m pip install --upgrade cmake ninja
           if ($LASTEXITCODE -ne 0) { throw 'Could not install CMake/Ninja.' }
 
-      # o-xtb posiada w CMakeLists.txt blok if(WIN32) z flagami GNU (-static, -Wl,--stack).
-      # Ograniczamy go wylacznie do kompilatora GNU, aby uniknac bledow linkera MSVC/Intel.
+      # Izoluje flagi GNU (-static, -Wl,--stack) w CMakeLists.txt wylacznie do gfortran
       - name: Restrict GNU linker flags in CMakeLists.txt to GNU compiler
         run: |
           $ErrorActionPreference = 'Stop'
@@ -92,19 +94,24 @@ jobs:
           python patch_windows_link.py
           if ($LASTEXITCODE -ne 0) { throw 'CMake linker patch failed.' }
 
-      - name: Initialize MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
-
       - name: Configure o-xtb with Intel ifx and oneMKL (Skylake AVX2 / O2)
         run: |
           $ErrorActionPreference = 'Stop'
+          $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
+          $ompLib = Get-ChildItem -Path $oneApi -Filter 'libiomp5md.lib' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ompLib) { throw 'Could not locate libiomp5md.lib in Intel oneAPI.' }
+
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_Fortran_COMPILER=ifx `
             -DCMAKE_C_COMPILER=icx `
             '-DCMAKE_EXE_LINKER_FLAGS=/STACK:134217728 /RELEASE /INCREMENTAL:NO' `
-            '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /QxCORE-AVX2 /heap-arrays' `
-            '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /QxCORE-AVX2' `
+            '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /D_WIN32 /QxCORE-AVX2 /heap-arrays' `
+            '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /D_WIN32 /QxCORE-AVX2' `
+            '-DOpenMP_Fortran_FLAGS=-Qiopenmp' `
+            '-DOpenMP_Fortran_LIB_NAMES=libiomp5md' `
+            '-DOpenMP_Fortran_VERSION=5.1' `
+            "-DOpenMP_libiomp5md_LIBRARY=$($ompLib.FullName -replace '\\','/')" `
             -DBLA_VENDOR=Intel10_64lp `
             -DWITH_TBLITE=OFF -DWITH_CPCMX=OFF -DWITH_OBJECT=OFF `
             -DWITH_TESTS=ON -DTEST_DRIVE_BUILD_TESTING=OFF
@@ -199,3 +206,4 @@ jobs:
           name: oxtb-windows-x64-i7-6820HQ-mkl-O2
           path: dist/
           if-no-files-found: error
+
