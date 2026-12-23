@@ -23,6 +23,7 @@ jobs:
         with:
           repository: OwenChan-0216/o-xtb
           submodules: recursive
+          ref: f54e3846d79aabbce3ca1b1a56c16d0f33e4b3a4
 
       - name: Initialize MSVC environment first
         uses: ilammy/msvc-dev-cmd@v1
@@ -30,10 +31,11 @@ jobs:
       - name: Install Intel Fortran Compiler and oneMKL
         run: |
           $ErrorActionPreference = 'Stop'
-          $packages = @('Intel.OneAPI.FortranCompiler', 'Intel.OneAPI.MKL.Devel')
-          foreach ($pkg in $packages) {
-            Write-Host "Installing $pkg..."
-            winget install --id $pkg --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+          # oneMKL 2025.3 ships *.2.dll; 2026.x ships *.3.dll
+          $packages = @{ 'Intel.FortranCompiler' = '2025.3.3'; 'Intel.oneMKL' = '2025.3.1' }
+          foreach ($pkg in $packages.Keys) {
+            Write-Host "Installing $pkg $($packages[$pkg])..."
+            winget install --id $pkg --exact --version $packages[$pkg] --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
             if ($LASTEXITCODE -ne 0) {
               throw "Could not install $pkg (exit $LASTEXITCODE)."
             }
@@ -46,7 +48,7 @@ jobs:
           if errorlevel 1 exit /b 1
           where ifx
           if errorlevel 1 exit /b 1
-          where icx
+          where cl
           if errorlevel 1 exit /b 1
           if not defined MKLROOT exit /b 1
           if not exist "%MKLROOT%\lib\mkl_core_dll.lib" exit /b 1
@@ -127,10 +129,10 @@ jobs:
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_Fortran_COMPILER=ifx `
-            -DCMAKE_C_COMPILER=icx `
+            -DCMAKE_C_COMPILER=cl `
             '-DCMAKE_EXE_LINKER_FLAGS=/STACK:134217728 /RELEASE /INCREMENTAL:NO' `
-            '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /fpp /D_WIN32 /QxCORE-AVX2 /heap-arrays' `
-            '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /D_WIN32 /QxCORE-AVX2' `
+            '-DCMAKE_Fortran_FLAGS_RELEASE=/O2 /DNDEBUG /fpp /D_WIN32 /QxCORE-AVX2 /heap-arrays /real-size:64' `
+            '-DCMAKE_C_FLAGS_RELEASE=/O2 /DNDEBUG /D_WIN32 /arch:AVX2' `
             '-DOpenMP_Fortran_FLAGS=-Qiopenmp' `
             '-DOpenMP_Fortran_LIB_NAMES=libiomp5md' `
             '-DOpenMP_Fortran_VERSION=5.1' `
@@ -164,8 +166,8 @@ jobs:
           ) | Where-Object { Test-Path $_ } | Select-Object -Unique
           $env:PATH = ($dllDirs -join ';') + ';' + $env:PATH
 
-          ctest --test-dir build --output-on-failure `
-            -R '^(o-xtb/gfn2|o-xtb/landscape-optimize-math|xtb/Argparser_print_(version|help|license)|xtb/Info|xtb/xtbpath-default|xtb/landscape-(opt|opt-energy|ljson-default|gfn-value))$' `
+          ctest --test-dir build --output-on-failure --no-tests=error `
+            -R '^(o-xtb/gfn2|o-xtb/gxtb-(parameters|basis|integrals|matrices|geometry|fixed|scf)|o-xtb/landscape-optimize-math|xtb/Argparser_print_(version|help|license)|xtb/Info|xtb/xtbpath-default|xtb/landscape-(opt|opt-energy|ljson-default|gfn-value))$' `
             -E 'o-xtb/docking|xtb/CAPI|mctc-lib/ncoord'
           if ($LASTEXITCODE -ne 0) { throw 'Smoke tests failed.' }
 
@@ -182,15 +184,16 @@ jobs:
           $oneApi = 'C:\Program Files (x86)\Intel\oneAPI'
           $mklRoots = @($env:MKLROOT, (Join-Path $oneApi 'mkl\latest')) |
             Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
-          $requiredMklDlls = @('mkl_avx2.2.dll', 'mkl_core.2.dll', 'mkl_intel_thread.2.dll')
-          foreach ($name in $requiredMklDlls) {
+          $patterns = @('mkl_core.*.dll', 'mkl_intel_thread.*.dll', 'mkl_avx2.*.dll',
+                        'mkl_def.*.dll', 'mkl_vml_avx2.*.dll', 'mkl_vml_def.*.dll')
+          foreach ($pattern in $patterns) {
             $found = $null
             foreach ($root in $mklRoots) {
-              $found = Get-ChildItem -Path $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              $found = Get-ChildItem -Path $root -Filter $pattern -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
               if ($found) { break }
             }
-            if (-not $found) { throw "Required MKL DLL '$name' was not found." }
-            Copy-Item $found.FullName (Join-Path $dist $name) -Force
+            if (-not $found) { throw "Required MKL DLL '$pattern' was not found." }
+            Copy-Item $found.FullName (Join-Path $dist $found.Name) -Force
           }
 
           $runtimeRoots = @(
@@ -210,10 +213,26 @@ jobs:
 
           $batLines = @(
             '@echo off',
-            'echo =====================================================================',
-            'echo  Srodowisko o-xtb (z wbudowanym g-xTB 2.0.1) - Intel MKL / i7-6820HQ',
-            'echo  Stos oraz 8 watkow OpenMP/MKL sa gotowe do pracy.',
-            'echo  Przyklady uzycia:',
-            'echo    oxtb.exe water.xyz --gxtb --sp',
-            'echo    oxtb.exe water.xyz --gfn 2 --opt',
-            'echo =====================================================================',
+            'set "PATH=%~dp0;%PATH%"',
+            'set OMP_NUM_THREADS=4',
+            'set MKL_NUM_THREADS=4',
+            'set OMP_STACKSIZE=1G',
+            'echo o-xtb / g-xTB - przyklad: oxtb.exe water.xyz --gxtb --sp',
+            'cmd /k'
+          )
+          $batLines | Set-Content -Encoding ascii (Join-Path $dist 'oxtb-env.bat')
+
+      - name: Upload portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxtb-windows-x64-mkl
+          path: dist/
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
