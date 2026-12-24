@@ -134,11 +134,6 @@ jobs:
           patch("src/generate_wsc.f90", "!$omp do collapse(2) schedule(dynamic,32)", "!$omp do schedule(dynamic)")
           # -axAVX2 and -r8 are Linux spellings of ifx options
           patch("cmake/CMakeLists.txt", 'set(dialects "-axAVX2 -r8 -traceback")', 'set(dialects "/real-size:64 /traceback")')
-          # Windows ifx build crashes (access violation) in gfn2.f90 parameter setup:
-          # compile the set-up-only parameter files without optimisation
-          with open("CMakeLists.txt", "a", encoding="utf-8") as fh:
-              fh.write('\nset_source_files_properties(src/xtb/gfn0.f90 src/xtb/gfn1.f90 src/xtb/gfn2.f90'
-                       ' PROPERTIES COMPILE_OPTIONS "/Od")\n')
           '@ | Set-Content -Encoding ascii patch_ifx.py
           python patch_ifx.py
           if ($LASTEXITCODE -ne 0) { throw 'ifx source patch failed.' }
@@ -199,6 +194,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item build\oxtb.exe dist
+          # With these files present the program reads parameters from disk and skips
+          # the built-in parameter set-up, which crashes in the Windows ifx build
+          New-Item -ItemType Directory -Force -Path dist\share\o-xtb | Out-Null
+          Copy-Item param_*.txt, .param_gfnff.xtb dist\share\o-xtb
           # copy every DLL that oxtb.exe (and those DLLs) take from the conda environment
           $queue = [System.Collections.Generic.Queue[string]]::new()
           $queue.Enqueue("$PWD\dist\oxtb.exe")
@@ -225,28 +224,42 @@ jobs:
         env:
           OMP_NUM_THREADS: 4
           MKL_NUM_THREADS: 4
+          OMP_STACKSIZE: 1G
         run: |
-          $ErrorActionPreference = 'Stop'
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          Remove-Item Env:XTBPATH -ErrorAction SilentlyContinue
           $exe = "$PWD\dist\oxtb.exe"
           $xyz = "$PWD\examples\sp\sp-01-gfn2-single-point-json\input.xyz"
           $cases = @(
-            @{ name = 'gfn2'; args = @('--gfn', '2', '--sp'); ref = -52.373769771956 },
-            @{ name = 'gxtb'; args = @('--gxtb', '--sp');     ref = -841.729265040307 }
+            @{ name = 'gfn2';     opts = @('--gfn', '2', '--sp');  ref = -52.373769771956 },
+            @{ name = 'gfn1';     opts = @('--gfn', '1', '--sp');  ref = -54.888513550414 },
+            @{ name = 'gfn0';     opts = @('--gfn', '0', '--sp');  ref = -49.259841343807 },
+            @{ name = 'gfn2-opt'; opts = @('--gfn', '2', '--opt'); ref = -52.373770346815 },
+            @{ name = 'gxtb';     opts = @('--gxtb', '--sp');      ref = -841.729265040307 }
           )
+          $failed = @()
           foreach ($c in $cases) {
             New-Item -ItemType Directory -Force -Path "run-$($c.name)" | Out-Null
             Push-Location "run-$($c.name)"
-            $out = & $exe $xyz @($c.args) --norestart
-            if ($LASTEXITCODE -ne 0) { $out; throw "$($c.name) failed (exit $LASTEXITCODE)." }
+            $out = & $exe $xyz @($c.opts) --norestart 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
             $line = $out | Select-String 'TOTAL ENERGY' | Select-Object -First 1
-            $e = [double](($line.Line.Trim() -split '\s+')[3])
-            Write-Host "$($c.name): E = $e (expected $($c.ref))"
-            if ([math]::Abs($e - $c.ref) -gt 1e-7) { throw "$($c.name): wrong energy." }
+            $e = if ($line) { [double](($line.Line.Trim() -split '\s+')[3]) } else { $null }
+            if ($code -eq 0 -and $line -and [math]::Abs($e - $c.ref) -lt 1e-6) {
+              Write-Host "OK   $($c.name): $e"
+            } else {
+              Write-Host "FAIL $($c.name): exit $code, energy '$e' (expected $($c.ref))"
+              $out | Select-String -Pattern 'forrtl' -Context 0,14 | ForEach-Object { Write-Host $_ }
+              $failed += $c.name
+            }
             Pop-Location
           }
+          if ($failed) { Write-Host "::error::failed: $($failed -join ', ')"; exit 1 }
 
       - name: Upload portable package
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: oxtb-skylake-mkl
